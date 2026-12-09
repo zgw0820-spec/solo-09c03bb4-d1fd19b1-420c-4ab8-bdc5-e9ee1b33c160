@@ -1,0 +1,34 @@
+services:
+  core-cropper:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: core-framebuffer-cropper:1.0.0
+    container_name: core-framebuffer-cropper
+    restart: unless-stopped
+    ports:
+      # Host port can be overridden with HOST_PORT, e.g. HOST_PORT=9090 docker compose up
+      - "${HOST_PORT:-8080}:8080"
+    environment:
+      # Port inside the container; the published side is controlled above.
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      CORE_SHRINK_DATA: "/data"
+    volumes:
+      # Persists uploaded-job metadata and every repeatably downloadable
+      # cropped core; the page reports the disk space these products add.
+      - core-cropper-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8080')+'/api/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 5
+
+volumes:
+  core-cropper-data:
+    name: core-cropper-data

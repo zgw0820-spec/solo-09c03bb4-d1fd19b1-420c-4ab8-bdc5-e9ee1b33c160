@@ -1,0 +1,20 @@
+# Runtime data (upload spools + cropped artifacts + meta)
+/data/
+/data-*/
+*.core.out
+*.cropped.core
+*.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
