@@ -91,6 +91,46 @@
     </div>
   </section>
 
+  <!-- ============ 1b. 在途上传与空闲时限 ============ -->
+  <section class="card" aria-labelledby="liveTitle">
+    <div class="card-head-row">
+      <h2 id="liveTitle" class="card-title"><span class="step live-step">●</span>在途上传与空闲时限（值班监控）</h2>
+      <span class="live-auto">每 1.5 秒自动刷新</span>
+    </div>
+
+    <div class="idle-settings">
+      <div class="idle-settings-main">
+        <div class="idle-label">上传空闲时限</div>
+        <div class="idle-controls">
+          <input type="number" id="idleTimeoutInput" min="1" step="1" inputmode="numeric"
+                 placeholder="秒，留空表示关闭">
+          <span class="idle-unit">秒</span>
+          <button type="button" class="btn btn-mini" id="saveIdleBtn">应用</button>
+          <button type="button" class="btn btn-mini" id="disableIdleBtn">关闭时限</button>
+          <span class="idle-state" id="idleState">读取中…</span>
+        </div>
+        <div class="idle-hint">
+          接收期间连续无新字节达到时限，即使连接还开着也会结束接收、释放暂存空间并记为超时（超时任务不出片）；
+          变更<strong>无需重启服务</strong>，对在途上传同样生效。关闭后，尚未判超时的上传继续等待数据。
+        </div>
+      </div>
+    </div>
+
+    <div class="table-wrap live-table-wrap">
+      <table class="history-table live-table" id="liveTable">
+        <thead>
+          <tr>
+            <th>任务</th><th>阶段</th><th>服务端已收请求体字节</th>
+            <th>无进展时长</th><th>已用时</th><th>源文件 / 备注</th>
+          </tr>
+        </thead>
+        <tbody id="liveBody">
+          <tr><td colspan="6" class="empty-cell">当前没有在途上传</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <!-- ============ 2. 分析结果 ============ -->
   <section id="resultSection" hidden>
     <section class="card" aria-labelledby="analysisTitle">

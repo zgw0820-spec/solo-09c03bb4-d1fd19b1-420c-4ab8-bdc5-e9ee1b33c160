@@ -113,6 +113,66 @@ def process_upload(
     return result
 
 
+def record_upload_timeout(
+    store: JobStore,
+    job_id: str,
+    exc,
+    *,
+    source_name: str = "",
+    content_type: str = "",
+    content_length: int | None = None,
+) -> None:
+    """Persist a job whose request body stalled past the upload idle limit.
+
+    A timed-out job never reaches analysis, so it must never produce an
+    artifact.  Its spooled (partial) upload is released here.
+    """
+    received = int(getattr(exc, "received_bytes", 0) or 0)
+    limit = getattr(exc, "limit_seconds", None)
+    idle = getattr(exc, "idle_seconds", None)
+    meta: dict[str, Any] = {
+        "ok": False,
+        "status": "timeout",
+        "job_id": job_id,
+        "created_at": _now_iso(),
+        "source_name": source_name,
+        "request": None,
+        "upload": {
+            "reason": "idle_timeout",
+            "received_bytes": received,
+            "idle_seconds": round(float(idle), 3) if idle is not None else None,
+            "idle_timeout_seconds": limit,
+            "content_length": content_length,
+            "content_type": content_type,
+        },
+        "error": {
+            "code": "UPLOAD_IDLE_TIMEOUT",
+            "status": 408,
+            "message": (
+                f"上传空闲超时：接收期间连续 {idle:.1f} 秒没有收到新的请求体字节"
+                if idle is not None
+                else "上传空闲超时：接收期间长时间没有收到新的请求体字节"
+            ) + (
+                f"（空闲时限 {limit:g} 秒，已接收 {received} 字节），"
+                "连接虽未断开但已结束接收并释放暂存空间，本任务按超时处理、不出片；"
+                "收包间隔未超限时的慢传不受影响，可重新上传。"
+                if limit is not None
+                else "，本任务按超时处理、不出片；可重新上传。"
+            ),
+            "detail": {
+                "received_bytes": received,
+                "idle_seconds": round(float(idle), 3) if idle is not None else None,
+                "idle_timeout_seconds": limit,
+            },
+        },
+    }
+    try:
+        store.save_meta(job_id, meta)
+    except Exception:
+        pass
+    store.cleanup_upload(job_id)
+
+
 def record_rejection(
     store: JobStore,
     job_id: str,

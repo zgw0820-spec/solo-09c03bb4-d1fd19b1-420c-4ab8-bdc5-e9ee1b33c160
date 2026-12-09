@@ -40,6 +40,9 @@
     historyBody: $("historyBody"), refreshHistoryBtn: $("refreshHistoryBtn"),
     healthDot: $("healthDot"), healthText: $("healthText"),
     toast: $("toast"),
+    liveBody: $("liveBody"), idleTimeoutInput: $("idleTimeoutInput"),
+    saveIdleBtn: $("saveIdleBtn"), disableIdleBtn: $("disableIdleBtn"),
+    idleState: $("idleState"),
   };
 
   let selectedFile = null;
@@ -229,7 +232,12 @@
         loadHistory();
         loadStorage();
       } else {
+        if (data && data.error === "UPLOAD_IDLE_TIMEOUT") {
+          data.message = data.message
+            || "上传空闲超时：服务端在时限内没有收到新字节，已结束接收并释放暂存空间，本任务不出片。";
+        }
         showError(data || { error: "HTTP_" + xhr.status, message: xhr.responseText.slice(0, 800) }, xhr.status);
+        loadHistory();
       }
     };
     xhr.onerror = () => {
@@ -475,6 +483,12 @@
         sizeCell = `<div class="mono">${formatBytes(j.artifact.size_bytes)}</div>
                     <div style="color:var(--text-faint);font-size:0.76rem">占盘 ${formatBytes(j.artifact.disk_bytes)}</div>`;
         action = `<a class="icon-link" href="${j.artifact.download_url || `/api/jobs/${j.job_id}/download`}" download="${escapeHtml(j.artifact.filename || "cropped.core")}">下载</a>`;
+      } else if (j.status === "timeout") {
+        const up = j.upload || {};
+        const msg = (j.error && j.error.message) || "上传空闲超时，未出片";
+        status = `<span class="badge timeout" title="${escapeHtml(msg)}">上传超时 · 不出片</span>`;
+        sizeCell = `<span style="color:var(--text-faint)">已收 ${formatBytes(up.received_bytes || 0)}，无成品</span>`;
+        action = `<span class="reason" title="${escapeHtml(msg)}">${escapeHtml(msg.slice(0, 40))}${msg.length > 40 ? "…" : ""}</span>`;
       } else {
         const code = (j.error && j.error.code) || "REJECTED";
         const msg = (j.error && j.error.message) || "处理被拒绝";
@@ -538,4 +552,138 @@
   loadHistory();
   loadStorage();
   setInterval(checkHealth, 15000);
+
+  // ----------------------------------------------------- live upload monitor
+  const STAGE_LABELS = {
+    receiving: "接收中（等待数据）",
+    processing: "接收完成 · 正在裁取",
+    ok: "完成出片",
+    rejected: "已拒绝",
+    timeout: "上传超时",
+  };
+
+  function fmtDuration(sec) {
+    if (sec == null || Number.isNaN(Number(sec))) return "—";
+    const v = Math.max(0, Number(sec));
+    if (v < 60) return `${v.toFixed(v < 10 ? 1 : 0)} 秒`;
+    const m = Math.floor(v / 60);
+    const s = Math.round(v % 60);
+    return `${m} 分 ${String(s).padStart(2, "0")} 秒`;
+  }
+
+  async function loadUploadSettings() {
+    try {
+      const resp = await fetch("/api/upload-settings", { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const st = data.settings || {};
+      if (document.activeElement !== els.idleTimeoutInput) {
+        els.idleTimeoutInput.value = st.idle_timeout_enabled
+          ? String(Math.round(st.idle_timeout_seconds))
+          : "";
+      }
+      if (st.idle_timeout_enabled) {
+        els.idleState.textContent = `已启用 · ${fmtDuration(st.idle_timeout_seconds)}无新字节即超时（对在途上传生效）`;
+        els.idleState.className = "idle-state on";
+      } else {
+        els.idleState.textContent = "已关闭 · 在途上传会持续等待数据";
+        els.idleState.className = "idle-state off";
+      }
+    } catch (_) { /* offline */ }
+  }
+
+  async function saveIdleTimeout(value) {
+    try {
+      const resp = await fetch("/api/upload-settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idle_timeout_seconds: value }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data || !data.ok) {
+        showToast((data && data.message) || "设置失败，请输入正数秒，或留空 / 0 关闭");
+        return;
+      }
+      await loadUploadSettings();
+      const st = data.settings || {};
+      showToast(st.idle_timeout_enabled
+        ? `空闲时限已设为 ${fmtDuration(st.idle_timeout_seconds)}，对在途上传立即生效`
+        : "空闲时限已关闭，尚未超时的在途上传继续等待数据");
+    } catch (_) {
+      showToast("无法连接服务端，设置未生效");
+    }
+  }
+
+  els.saveIdleBtn.addEventListener("click", () => {
+    const raw = els.idleTimeoutInput.value.trim();
+    if (raw === "") { saveIdleTimeout(null); return; }
+    const secs = Number(raw);
+    if (!Number.isFinite(secs) || secs <= 0) {
+      showToast("请输入正数秒，或清空后点“关闭时限”");
+      return;
+    }
+    saveIdleTimeout(secs);
+  });
+  els.disableIdleBtn.addEventListener("click", () => {
+    els.idleTimeoutInput.value = "";
+    saveIdleTimeout(null);
+  });
+  els.idleTimeoutInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); els.saveIdleBtn.click(); }
+  });
+
+  function renderLiveUploads(payload) {
+    const list = (payload && payload.uploads) || [];
+    if (!list.length) {
+      els.liveBody.innerHTML =
+        `<tr><td colspan="6" class="empty-cell">当前没有在途上传</td></tr>`;
+      return;
+    }
+    // Active uploads first, then most recent finished ones.
+    const order = { receiving: 0, processing: 1, ok: 2, rejected: 3, timeout: 4 };
+    list.sort((a, b) => (order[a.stage] ?? 9) - (order[b.stage] ?? 9)
+      || (b.started_at_epoch || 0) - (a.started_at_epoch || 0));
+    els.liveBody.innerHTML = list.slice(0, 30).map((u) => {
+      const stage = STAGE_LABELS[u.stage] || u.stage;
+      const limit = u.idle_timeout_seconds;
+      let idleClass = "";
+      if (u.stage === "receiving" && limit) {
+        if (u.idle_seconds >= limit) idleClass = "idle-danger";
+        else if (u.idle_seconds >= limit * 0.7) idleClass = "idle-warn";
+      }
+      const bytesText = u.content_length
+        ? `${formatInt(u.received_bytes)} / ${formatInt(u.content_length)} B`
+          + (u.progress_fraction != null
+             ? `（${Math.round(u.progress_fraction * 100)}%）` : "")
+        : `${formatInt(u.received_bytes)} B`;
+      const note = u.stage === "timeout"
+        ? (u.message || "上传空闲超时，未出片")
+        : (u.source_name || "—");
+      return `<tr>
+        <td class="mono-small" title="${escapeHtml(u.job_id)}">${escapeHtml(u.job_id.slice(0, 12))}…</td>
+        <td><span class="stage-badge ${u.stage}">${escapeHtml(stage)}</span></td>
+        <td class="num mono-small">${bytesText}</td>
+        <td class="num ${idleClass}">${fmtDuration(u.idle_seconds)}${
+          limit ? ` <span style="color:var(--text-faint)">/ 限 ${fmtDuration(limit)}</span>` : ""
+        }</td>
+        <td class="num">${fmtDuration(u.elapsed_seconds)}</td>
+        <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+            title="${escapeHtml(note)}">${escapeHtml(note)}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  async function loadLiveUploads() {
+    try {
+      const resp = await fetch("/api/uploads", { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      renderLiveUploads(data);
+    } catch (_) { /* offline: keep last table */ }
+  }
+
+  loadUploadSettings();
+  loadLiveUploads();
+  setInterval(loadUploadSettings, 5000);
+  setInterval(loadLiveUploads, 1500);
 })();

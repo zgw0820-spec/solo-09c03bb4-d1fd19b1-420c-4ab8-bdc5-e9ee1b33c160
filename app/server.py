@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import faulthandler
 import json
+import math
 import os
 import re
 import shutil
@@ -41,6 +42,16 @@ from urllib.parse import parse_qs, urlparse
 
 from . import core, multipart, pipeline
 from .store import JobStore
+from .uploads import (
+    STAGE_OK,
+    STAGE_PROCESSING,
+    STAGE_REJECTED,
+    STAGE_TIMEOUT,
+    IdleWatchReader,
+    UploadIdleTimeout,
+    UploadRegistry,
+    UploadSettings,
+)
 
 _DEBUG = os.environ.get("CROPPER_DEBUG") == "1"
 
@@ -245,6 +256,19 @@ class CropperHandler(BaseHTTPRequestHandler):
             jobs = store.list_jobs()
             self.send_json({"ok": True, "jobs": jobs, "storage": store.storage_stats()})
             return
+        if path == "/api/uploads":
+            registry: UploadRegistry = self.server.upload_registry  # type: ignore[attr-defined]
+            settings: UploadSettings = self.server.upload_settings  # type: ignore[attr-defined]
+            self.send_json({
+                "ok": True,
+                "uploads": registry.snapshots(settings),
+                "settings": settings.snapshot(),
+            })
+            return
+        if path == "/api/upload-settings":
+            settings = self.server.upload_settings  # type: ignore[attr-defined]
+            self.send_json({"ok": True, "settings": settings.snapshot()})
+            return
 
         m = re.fullmatch(r"/api/jobs/([0-9a-f]{32})", path)
         if m:
@@ -266,20 +290,44 @@ class CropperHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/upload-settings":
+            self._handle_upload_settings()
+            return
+
         if path not in ("/api/process", "/api/analyze"):
             self.send_error_json(404, "NOT_FOUND", f"未知路径：{path}")
             return
 
         store: JobStore = self.server.store  # type: ignore[attr-defined]
+        settings: UploadSettings = self.server.upload_settings  # type: ignore[attr-defined]
+        registry: UploadRegistry = self.server.upload_registry  # type: ignore[attr-defined]
         job_id = store.new_job_id()
         job_dir = store.job_dir(job_id)
         upload_path = store.upload_path(job_id)
         query = parse_qs(parsed.query)
         ctype = self.headers.get("Content-Type", "") or ""
+        cl_header = self.headers.get("Content-Length")
+        try:
+            content_length = int(cl_header) if cl_header is not None else None
+        except ValueError:
+            content_length = None
+
+        registry.begin(
+            job_id, content_length=content_length, content_type=ctype
+        )
+        # Socket-backed idle watcher: bounded polls let a stalled request
+        # body time out even while the TCP connection stays open.
+        watcher = IdleWatchReader(
+            self.rfile, self.connection, settings, registry, job_id
+        )
 
         start_raw = None
         size_raw = None
         source_name = "upload.core"
+        final_stage = STAGE_REJECTED
+        timed_out = False
+        idle_exc: UploadIdleTimeout | None = None
 
         try:
             if ctype.lower().startswith("multipart/form-data"):
@@ -300,17 +348,19 @@ class CropperHandler(BaseHTTPRequestHandler):
                     # The first file part is the core upload.
                     if not file_state["taken"]:
                         file_state["taken"] = True
+                        if filename:
+                            source_name = Path(filename).name
+                            registry.update(job_id, source_name=source_name)
                         return open(upload_path, "wb")
                     return open(os.devnull, "wb")
 
                 t_parse0 = time.monotonic()
-                cl_header = self.headers.get("Content-Length")
-                body_stream: object = self.rfile
+                body_stream: object = watcher
                 if cl_header is not None:
                     # Bound parsing to the declared body so an empty or
                     # truncated multipart fails fast instead of blocking.
                     body_stream = multipart.LimitedReader(
-                        self.rfile, int(cl_header or 0))
+                        watcher, int(cl_header or 0))
                 fields, files = multipart.parse_multipart(
                     body_stream, boundary, sink_factory
                 )
@@ -331,6 +381,7 @@ class CropperHandler(BaseHTTPRequestHandler):
                     if fpart["name"] in FILE_FIELD_NAMES and fpart["filename"]:
                         source_name = Path(fpart["filename"]).name
                         break
+                registry.update(job_id, source_name=source_name)
 
             elif ctype.lower().startswith("application/octet-stream") or \
                     ctype.lower().startswith("application/x-elf") or \
@@ -341,10 +392,14 @@ class CropperHandler(BaseHTTPRequestHandler):
                         "BAD_REQUEST", "原始二进制上传缺少 Content-Length 或为空。",
                         status=400,
                     )
+                name_q = query.get("name") or query.get("filename")
+                if name_q:
+                    source_name = Path(name_q[0]).name
+                    registry.update(job_id, source_name=source_name)
                 with open(upload_path, "wb") as out:
                     remaining = length
                     while remaining > 0:
-                        chunk = self.rfile.read(min(1 << 20, remaining))
+                        chunk = watcher.read(min(1 << 20, remaining))
                         if not chunk:
                             raise core.CoreError(
                                 "UPLOAD_TRUNCATED",
@@ -352,9 +407,6 @@ class CropperHandler(BaseHTTPRequestHandler):
                             )
                         out.write(chunk)
                         remaining -= len(chunk)
-                name_q = query.get("name") or query.get("filename")
-                if name_q:
-                    source_name = Path(name_q[0]).name
                 start_raw = _pick_field({}, START_KEYS, query, self.headers)
                 size_raw = _pick_field({}, SIZE_KEYS, query, self.headers)
 
@@ -372,6 +424,12 @@ class CropperHandler(BaseHTTPRequestHandler):
                     "multipart/form-data（文件字段）或 application/octet-stream（原始 core）。",
                     status=400,
                 )
+
+            # The complete request body is in: from now on we are no longer
+            # waiting for data — analysis / cropping has started.  Restore
+            # the socket so response writing keeps the server's usual mode.
+            watcher.restore_socket()
+            registry.set_stage(job_id, STAGE_PROCESSING)
 
             if start_raw is None:
                 raise core.CoreError(
@@ -391,6 +449,8 @@ class CropperHandler(BaseHTTPRequestHandler):
                 store, job_id, upload_path, source_name, start_raw, size_raw
             )
             _dbg(f"pipeline done in {time.monotonic()-t_proc0:.3f}s job={job_id}")
+            final_stage = STAGE_OK
+            registry.set_stage(job_id, STAGE_OK)
             try:
                 self.send_json(result, 200)
             except (BrokenPipeError, ConnectionResetError):
@@ -401,17 +461,63 @@ class CropperHandler(BaseHTTPRequestHandler):
                     "client disconnected before receiving job %s result", job_id
                 )
 
+        except UploadIdleTimeout as exc:
+            # No new request-body byte within the idle limit while the
+            # connection stayed open: stop receiving, release the spool,
+            # record a timeout job (no artifact) and close this connection
+            # so no body bytes can be mistaken for a next keep-alive request.
+            timed_out = True
+            idle_exc = exc
+            final_stage = STAGE_TIMEOUT
+            watcher.restore_socket()
+            pipeline.record_upload_timeout(
+                store, job_id, exc,
+                source_name=source_name, content_type=ctype,
+                content_length=content_length,
+            )
+            registry.finish(
+                job_id, STAGE_TIMEOUT, error_code="UPLOAD_IDLE_TIMEOUT",
+                message="上传空闲超时，已结束接收并释放暂存空间",
+            )
+            self.close_connection = True
+            try:
+                self.send_error_json(
+                    408, "UPLOAD_IDLE_TIMEOUT",
+                    (
+                        f"上传空闲超时：接收期间连续 {exc.idle_seconds:.1f} 秒没有新的请求体字节"
+                        f"（空闲时限 {exc.limit_seconds:g} 秒，已接收 {exc.received_bytes} 字节），"
+                        "连接虽未断开，服务端仍结束接收、释放暂存空间并将任务记为超时；"
+                        "本任务不出片。收包间隔未超限时的慢传不受影响，可重新上传。"
+                    ),
+                    detail={
+                        "received_bytes": exc.received_bytes,
+                        "idle_seconds": round(exc.idle_seconds, 3),
+                        "idle_timeout_seconds": exc.limit_seconds,
+                    },
+                    extra={"job_id": job_id},
+                )
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            self.log_message(
+                "upload job %s timed out after %.1fs idle (%d bytes received)",
+                job_id, exc.idle_seconds, exc.received_bytes,
+            )
+
         except core.CoreError as exc:
+            watcher.restore_socket()
             pipeline.record_rejection(
                 store, job_id, exc, source_name=source_name,
                 start_raw=start_raw, size_raw=size_raw,
             )
+            registry.finish(job_id, STAGE_REJECTED, error_code=exc.code,
+                            message=exc.message)
             try:
                 self.send_error_json(exc.status, exc.code, exc.message, exc.detail,
                                      extra={"job_id": job_id})
             except (BrokenPipeError, ConnectionResetError):
                 pass
         except (multipart.MultipartError, ValueError) as exc:
+            watcher.restore_socket()
             err = core.CoreError(
                 "UPLOAD_PARSE_ERROR",
                 f"上传内容解析失败：{exc}。请确认通过表单字段上传完整的 core 文件。",
@@ -421,6 +527,8 @@ class CropperHandler(BaseHTTPRequestHandler):
                 store, job_id, err, source_name=source_name,
                 start_raw=start_raw, size_raw=size_raw,
             )
+            registry.finish(job_id, STAGE_REJECTED, error_code=err.code,
+                            message=err.message)
             try:
                 self.send_error_json(400, err.code, err.message,
                                      extra={"job_id": job_id})
@@ -428,6 +536,7 @@ class CropperHandler(BaseHTTPRequestHandler):
                 pass
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
+            watcher.restore_socket()
             err = core.CoreError(
                 "INTERNAL_ERROR",
                 f"服务器处理时发生未预期错误：{type(exc).__name__}: {exc}",
@@ -437,11 +546,89 @@ class CropperHandler(BaseHTTPRequestHandler):
                 store, job_id, err, source_name=source_name,
                 start_raw=start_raw, size_raw=size_raw,
             )
+            registry.finish(job_id, STAGE_REJECTED, error_code=err.code,
+                            message=err.message)
             try:
                 self.send_error_json(500, err.code, err.message,
                                      extra={"job_id": job_id})
             except (BrokenPipeError, ConnectionResetError):
                 pass
+        finally:
+            # Idempotent: the timeout path already finished the tracker.
+            if not timed_out:
+                registry.finish(job_id, final_stage)
+            # Make sure the socket never keeps the poll timeout into the
+            # next keep-alive request on this connection.
+            watcher.restore_socket()
+            if idle_exc is None and job_dir.exists():
+                # Defensive: any leftover spool file is released.
+                store.cleanup_upload(job_id)
+
+    def _handle_upload_settings(self) -> None:
+        """GET/POST the process-wide upload idle-timeout setting.
+
+        Body (JSON): ``{"idle_timeout_seconds": 30}``; ``0`` / ``null`` /
+        negative-meaning tokens disable the limit.  Changes take effect
+        immediately, including for uploads already in progress.
+        """
+        settings: UploadSettings = self.server.upload_settings  # type: ignore[attr-defined]
+        if self.command != "POST":
+            self.send_json({"ok": True, "settings": settings.snapshot()})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 65536:
+            self.send_error_json(
+                400, "BAD_PARAMS",
+                "设置请求需要 JSON 请求体（不超过 64 KiB）。",
+            )
+            return
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.send_error_json(
+                400, "BAD_PARAMS", "请求体不是合法 JSON。",
+            )
+            return
+        if not isinstance(payload, dict):
+            self.send_error_json(400, "BAD_PARAMS", "请求体必须是 JSON 对象。")
+            return
+
+        key = next(
+            (k for k in ("idle_timeout_seconds", "idle_timeout", "timeout_seconds")
+             if k in payload),
+            None,
+        )
+        if key is None:
+            self.send_error_json(
+                400, "BAD_PARAMS",
+                "缺少字段 idle_timeout_seconds（秒；用 0 或 null 关闭时限）。",
+            )
+            return
+        value = payload[key]
+        try:
+            if value is None:
+                settings.update(None)
+            elif isinstance(value, bool):
+                raise ValueError
+            else:
+                seconds = float(value)
+                if not math.isfinite(seconds) or seconds < 0:
+                    raise ValueError
+                if seconds == 0:
+                    settings.update(None)
+                else:
+                    settings.update(seconds)
+        except (TypeError, ValueError):
+            self.send_error_json(
+                400, "BAD_PARAMS",
+                "idle_timeout_seconds 必须是正数秒，或用 0 / null 关闭时限。",
+            )
+            return
+        self.send_json({"ok": True, "settings": settings.snapshot()})
 
 
 def build_server(data_dir: str | Path | None = None,
@@ -453,6 +640,9 @@ def build_server(data_dir: str | Path | None = None,
         CropperHandler,
     )
     httpd.store = store  # type: ignore[attr-defined]
+    # Process-wide mutable upload idle-timeout setting + live upload table.
+    httpd.upload_settings = UploadSettings()  # type: ignore[attr-defined]
+    httpd.upload_registry = UploadRegistry()  # type: ignore[attr-defined]
     httpd.daemon_threads = True
     return httpd
 

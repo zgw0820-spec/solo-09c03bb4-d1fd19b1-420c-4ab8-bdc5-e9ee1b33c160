@@ -26,6 +26,13 @@
   **映射段数相同时，处理的额外内存不随转储数据量增长**
   （实测 16 MiB / 256 MiB 数据、均为 4 个 PT_LOAD 时，进程峰值 RSS
   均约 16 MiB；256 MiB 上传时服务端峰值 RSS 约 26 MiB）；
+- **上传空闲时限（值班监控）**：网页按任务实时显示服务端**已收请求体
+  字节数、无进展时长与当前阶段**（接收中等待数据 / 接收完成正在裁取）；
+  可在网页或 API **在线设置或关闭空闲时限，无需重启服务，对在途上传立即
+  生效**。接收期间连续无新字节达到时限，即使 TCP 连接仍开着，也会结束
+  接收、释放暂存空间并把任务记为**超时（不出片）**；收包间隔未超限的
+  慢传照常完成，已开始的裁取与成品下载不受影响；关闭时限后，尚未判超时
+  的上传可继续等待数据；
 - 可用 **Docker Compose** 一键启动。
 
 ## 快速开始
@@ -159,6 +166,7 @@ curl --data-binary @good.core \
 | `PHDR_TABLE_MISSING` / `PHDR_TABLE_INCOMPLETE` / `PHDR_TABLE_TRUNCATED` | 程序头表缺失 / 条目异常 / 超出 EOF |
 | `THREAD_STATE_INCOMPLETE` | PT_NOTE 段或 note 记录截断、缺少完整 NT_PRSTATUS 寄存器记录 |
 | `NO_READABLE_BYTES` | 选区内没有任何完整可读字节，无内容可裁 |
+| `UPLOAD_IDLE_TIMEOUT` (408) | 接收期间连续无新字节达到空闲时限（连接可能仍开着），任务记为超时、不出片 |
 | `INTERNAL_ERROR` (500) | 服务端意外错误（带 traceback 到日志） |
 
 ### 其他端点
@@ -167,10 +175,52 @@ curl --data-binary @good.core \
 - `GET /api/health`：存活检查（Docker healthcheck 使用）；
 - `GET /api/storage`：成品库逻辑大小 / 实际占盘（`st_blocks*512`）/
   成品数量 / 数据盘可用空间；
-- `GET /api/jobs`：最近处理记录（成功与被拒绝均含元数据）；
+- `GET /api/jobs`：最近处理记录（成功、被拒绝与**超时**均含元数据）；
 - `GET /api/jobs/<job_id>`：单个任务的完整 JSON；
 - `GET /api/jobs/<job_id>/download`：**重复下载**成品
   （`Content-Disposition: attachment; filename="<源名>.cropped.core"`）。
+
+### 上传空闲时限与在途监控（值班）
+
+大份 core 传到一半停住时，需要分清服务是在**等数据**还是已经**开始
+裁取**。服务为每个上传任务维护实时状态，并通过两个端点暴露：
+
+- `GET /api/uploads`：在途（及刚结束）任务列表，每项含
+  `stage`（`receiving` 接收中等待数据 / `processing` 接收完成正在裁取 /
+  `ok` / `rejected` / `timeout`）、服务端已收请求体字节 `received_bytes`、
+  声明的 `content_length` 与进度、`idle_seconds`（距上一个新字节的无进展
+  时长）、`elapsed_seconds`，以及当前生效的 `idle_timeout_seconds`；
+- `GET /api/upload-settings`：读取当前空闲时限
+  （`idle_timeout_seconds` 为 `null` 表示关闭）；
+- `POST /api/upload-settings`：**在线修改**，请求体
+  `{"idle_timeout_seconds": 30}`；传 `0` 或 `null` 关闭。变更无需重启，
+  下一次 socket 轮询（≤1 秒）即对**已经在途的上传**生效。
+
+```bash
+curl -s localhost:8080/api/upload-settings
+curl -s -X POST -H 'Content-Type: application/json' \
+     -d '{"idle_timeout_seconds":30}' localhost:8080/api/upload-settings
+curl -s -X POST -H 'Content-Type: application/json' \
+     -d '{"idle_timeout_seconds":null}' localhost:8080/api/upload-settings  # 关闭
+```
+
+行为约定：
+
+- **超时判定**：接收请求体期间，连续 `idle_timeout_seconds` 秒没有收到
+  任何**新的请求体字节**即判超时，**即使 TCP 连接仍然开着**。服务端结束
+  接收、删除 `upload.bin` 暂存、把任务记为 `status:"timeout"`，并返回
+  **HTTP 408 `UPLOAD_IDLE_TIMEOUT`**（带 `job_id` 与已收字节数），随后
+  关闭该连接；**超时任务不出片**，其下载返回 404。
+- **慢传不受影响**：只要相邻数据包的间隔不超过时限，无论整体多慢都能
+  正常完成；完整请求体收齐后进入 `processing`，裁取与成品下载不再受
+  空闲时限约束。
+- **在线关闭**：关闭时限后，尚未被判超时的上传会继续等待数据，数据
+  恢复后同一请求仍可完成。
+- 启动默认值可用环境变量 `CROPPER_UPLOAD_IDLE_TIMEOUT`（秒；`0`/`off`
+  关闭）覆盖，Docker Compose 下用 `UPLOAD_IDLE_TIMEOUT` 注入；运行期仍以
+  网页 / API 的在线设置为准。
+- 网页“在途上传与空闲时限”卡片每 1.5 秒刷新一次，无进展时长在接近时限时
+  变黄、达到时限变红；处理记录表中超时任务显示“上传超时 · 不出片”。
 
 服务端存储布局（`CORE_SHRINK_DATA`，容器内 `/data`）：
 
@@ -217,6 +267,10 @@ gdb -q -nx -batch -core frame.cropped.core \
 - 内存分类是纯区间运算（每段拆成 readable / truncated / not_dumped，
   再与选区求交、合并），复杂度 O(段数 log 段数)；
 - 上传 multipart 直接落盘（流式边界扫描，1 MiB 块、小体积 pushback）；
+  请求体读取经过空闲感知包装器：`select` 以 ≤1 秒的窗口轮询 socket，并
+  先用非阻塞 `peek` 探测 BufferedReader 的 C 层缓冲（keep-alive 下读头
+  可能预读部分请求体），因此既能在连接停滞时及时判超时，又不会误杀
+  已在内核 / 缓冲层到达的字节，也不改动 socket 的阻塞状态；
 - 裁取时用 1 MiB 缓冲分块 `seek → read → write`，输出先写
   `cropped.core.tmp` 再 `os.replace` 原子发布；
 - HTTP 层用 `ThreadingHTTPServer`，任务间无共享可变状态；
@@ -228,10 +282,11 @@ gdb -q -nx -batch -core frame.cropped.core \
 app/
   __init__.py
   __main__.py        # python3 -m app.server 入口
-  server.py          # HTTP 路由、流式 multipart 接入、静态资源、下载
+  server.py          # HTTP 路由、流式 multipart 接入、静态资源、下载、在途监控/设置 API
   multipart.py       # 流式 multipart 解析（read1 短读语义 + 长度上限）
+  uploads.py         # 在途上传注册表、可变空闲时限、空闲感知读取器（select 轮询 + 缓冲探测）
   core.py            # ELF64 解析/校验、范围分类、流式裁取 writer
-  pipeline.py        # 校验→分析→出片→meta 的编排与中文错误
+  pipeline.py        # 校验→分析→出片→meta 的编排与中文错误（含超时任务落盘）
   store.py           # 任务目录、meta、占盘统计
   cli.py             # 命令行入口
   web/
@@ -241,6 +296,7 @@ app/
 tests/
   make_fixtures.py   # 生成真实布局的合成 core 与各类断尾/畸形样本
   e2e_check.py       # 起服务 + HTTP + 真实 GDB 的 61 项端到端校验
+  timeout_check.py   # 裸 socket 停滞/慢传/在线改时限/关闭恢复的空闲超时校验
   memory_probe.py    # 同段数不同数据量的峰值 RSS 测量
 Dockerfile
 docker-compose.yml
@@ -256,6 +312,10 @@ python3 tests/make_fixtures.py /tmp/corelab/fixtures --big
 # 2) 端到端：自动起服务、跑全部 API/拒绝/重复下载/占盘断言，
 #    并调用系统中的 gdb（或 /tmp/tooling/bin/gdb）做寄存器与字节比对
 python3 tests/e2e_check.py /tmp/corelab/fixtures
+
+# 2b) 上传空闲时限：裸 socket 模拟连接不断开但停滞、收包间隔未超限的慢传、
+#     在线缩短/关闭时限、在途任务即时生效等 43 项断言
+python3 tests/timeout_check.py /tmp/corelab/fixtures
 
 # 3) 内存边界
 python3 tests/memory_probe.py /tmp/corelab/fixtures/mem_16m.core  \

@@ -14,6 +14,14 @@ services:
       PORT: "8080"
       HOST: "0.0.0.0"
       CORE_SHRINK_DATA: "/data"
+      # Upload idle timeout in seconds: how long the server keeps waiting
+      # for the next request-body byte.  Reached with the connection still
+      # open, the upload is ended, its spool released and the job recorded
+      # as timed out (no artifact).  Set to 0 / "off" to disable.  This is
+      # only the boot default: operators change it live from the web page
+      # (or POST /api/upload-settings), no restart needed, and changes apply
+      # to uploads already in flight.
+      CROPPER_UPLOAD_IDLE_TIMEOUT: "${UPLOAD_IDLE_TIMEOUT:-60}"
     volumes:
       # Persists uploaded-job metadata and every repeatably downloadable
       # cropped core; the page reports the disk space these products add.
